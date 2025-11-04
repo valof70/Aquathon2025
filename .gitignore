@@ -1,0 +1,33 @@
+# --- Fichiers Python compilés ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# --- Environnements virtuels ---
+.venv/
+venv/
+env/
+
+# --- Fichiers temporaires / cache ---
+*.log
+*.tmp
+*.bak
+*.swp
+
+# --- Données générées ---
+*.csv
+*.xlsx
+*.ods
+*.json
+*.png
+*.jpg
+*.svg
+
+# --- Fichiers de configuration locaux ---
+.vscode/
+.idea/
+
+# --- OS / système ---
+.DS_Store
+Thumbs.db
