@@ -31,3 +31,8 @@ env/
 # --- OS / système ---
 .DS_Store
 Thumbs.db
+
+
+# Empêcher tout secret d'être poussé
+.env
+*.env
