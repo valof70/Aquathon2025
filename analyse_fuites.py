@@ -19,6 +19,58 @@ import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from twilio.rest import Client
+from dotenv import load_dotenv
+
+load_dotenv()
+
+ACCOUNT_SID = os.getenv("TWILIO_SID")
+AUTH_TOKEN = os.getenv("TWILIO_TOKEN")
+TWILIO_NUM = os.getenv("TWILIO_NUM")
+TEL_DEST = os.getenv("TEL_DEST")
+
+
+# ---- TWILIO (chargement .env robuste + vérifs) ----
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from twilio.rest import Client
+
+# .env placé à côté de ce script, où qu'il soit lancé
+DOTENV_PATH = Path(__file__).with_name(".env")
+load_dotenv(dotenv_path=DOTENV_PATH, override=True)
+
+ACCOUNT_SID = os.getenv("TWILIO_SID")
+AUTH_TOKEN  = os.getenv("TWILIO_TOKEN")
+TWILIO_NUM  = os.getenv("TWILIO_NUM")
+TEL_DEST    = os.getenv("TEL_DEST")
+
+def _mask(s):
+    return (s[:4] + "…" + s[-4:]) if s and len(s) > 8 else str(s)
+
+print("[TWILIO CHECK] .env:", DOTENV_PATH)
+print("[TWILIO CHECK] SID:", _mask(ACCOUNT_SID), "TOKEN:", _mask(AUTH_TOKEN),
+      "FROM:", TWILIO_NUM, "TO:", TEL_DEST)
+
+if not ACCOUNT_SID or not AUTH_TOKEN:
+    raise RuntimeError(
+        "Identifiants Twilio manquants. Vérifie ton fichier .env et les clés "
+        "TWILIO_SID / TWILIO_TOKEN / TWILIO_NUM / TEL_DEST."
+    )
+
+client_sms = Client(ACCOUNT_SID, AUTH_TOKEN)
+
+def envoyer_sms(message: str):
+    try:
+        resp = client_sms.messages.create(
+            body=message,
+            from_=TWILIO_NUM,
+            to=TEL_DEST
+        )
+        print(f"[SMS envoyé] SID={resp.sid}")
+    except Exception as e:
+        print("[ERREUR SMS]", e)
+
 
 # ---------- Paramètres ----------
 PAS_MINUTES = 15
@@ -51,14 +103,36 @@ if not os.path.exists(chemin_series):
 if not os.path.exists(chemin_meta):
     raise FileNotFoundError(f"Fichier manquant : {chemin_meta}")
 
+
+
+
 df = pd.read_csv(chemin_series)        # colonnes: id_profil, heure (HH:MM), debit_Ls
 df_meta = pd.read_csv(chemin_meta)
+
+def analyser_consommateurs_amont(df_series, pas_secondes, seuil_gros_conso_Lj=500.0):
+    """
+    Calcule, pour chaque abonné :
+      - volume_journalier_L (somme(q*Δt))
+      - debit_max_Ls (utile pour repérer des profils atypiques)
+      - drapeau gros_consommateur (volume_journalier_L > seuil)
+    Retourne un DataFrame par id_profil.
+    """
+    vol_j = (df_series.groupby("id_profil")["debit_Ls"].sum() * pas_secondes).rename("volume_journalier_L")
+    qmax  = df_series.groupby("id_profil")["debit_Ls"].max().rename("debit_max_Ls")
+    amont = pd.concat([vol_j, qmax], axis=1).reset_index()
+    amont["gros_consommateur"] = amont["volume_journalier_L"] > seuil_gros_conso_Lj
+    return amont
 
 # Assurer l’ordre chronologique des heures
 ordre_heures = sorted(df["heure"].unique(),
                       key=lambda x: int(x.split(":")[0])*60 + int(x.split(":")[1]))
 df["heure"] = pd.Categorical(df["heure"], categories=ordre_heures, ordered=True)
 df = df.sort_values(["id_profil", "heure"], ignore_index=True)
+
+amont = analyser_consommateurs_amont(df, PAS_SECONDES, seuil_gros_conso_Lj=500.0)
+chemin_amont = os.path.join(DOSSIER, "consommateurs_amont.csv")
+amont.to_csv(chemin_amont, index=False, encoding="utf-8")
+print(f"[ok] Analyse amont consommateurs -> {chemin_amont}")
 
 # ---------- Volume total abonnés (L/j) ----------
 volumes_abonnes_par_profil = df.groupby("id_profil")["debit_Ls"].sum() * PAS_SECONDES
@@ -107,13 +181,34 @@ periode_nuit = df["heure"].between(HEURE_DEBUT_NUIT, HEURE_FIN_NUIT, inclusive="
 
 def stats_nocturnes(g):
     y = g["debit_Ls"].values
+    if y.size == 0:
+        return pd.Series({
+            "debit_moyen_Ls": np.nan,
+            "debit_med_Ls":   np.nan,
+            "debit_std_Ls":   np.nan,
+            "debit_min_Ls":   np.nan,
+            "debit_max_Ls":   np.nan,
+            "delta_Ls":       np.nan,
+            "volume_nocturne_estime_Lj": np.nan,   # sur base moyenne
+            "fuite_estimee_Lj_min":      np.nan,   # sur base min
+            "fuite_estimee_Lj_med":      np.nan,   # sur base médiane
+        })
+    mean = float(np.mean(y))
+    med  = float(np.median(y))
+    mn   = float(np.min(y))
+    mx   = float(np.max(y))
+    std  = float(np.std(y, ddof=0))
+    dlt  = mx - mn
     return pd.Series({
-        "debit_moyen_Ls": float(np.mean(y)),
-        "debit_std_Ls": float(np.std(y, ddof=0)),
-        "debit_min_Ls": float(np.min(y)),
-        "debit_max_Ls": float(np.max(y)),
-        "delta_Ls": float(np.max(y) - np.min(y)),
-        "volume_nocturne_estime_Lj": float(np.mean(y) * 86400.0),
+        "debit_moyen_Ls": mean,
+        "debit_med_Ls":   med,
+        "debit_std_Ls":   std,
+        "debit_min_Ls":   mn,
+        "debit_max_Ls":   mx,
+        "delta_Ls":       dlt,
+        "volume_nocturne_estime_Lj": mean * 86400.0,
+        "fuite_estimee_Lj_min":      mn   * 86400.0,   # estimation “conservatrice”
+        "fuite_estimee_Lj_med":      med  * 86400.0,   # estimation “robuste”
     })
 
 analyse_nuit = (
@@ -123,14 +218,18 @@ analyse_nuit = (
       .reset_index()
 )
 
-# Règle de décision : plateau constant et non négligeable
+# Règle de décision : plateau constant ET significatif
 analyse_nuit["fuite_suspecte"] = (
     (analyse_nuit["debit_moyen_Ls"] > SEUIL_DEBIT_MOYEN_LS) &
     (analyse_nuit["debit_std_Ls"]   < SEUIL_STD_LS) &
     (analyse_nuit["delta_Ls"]       < SEUIL_DELTA_LS)
 )
 
-# Rattacher quelques métadonnées utiles si présentes
+# Choix de l'estimation publiée : on prend le MIN nocturne (conservateur)
+analyse_nuit["volume_fuite_journalier_L"] = analyse_nuit["fuite_estimee_Lj_min"].fillna(0.0)
+
+
+# Rattacher métadonnées existantes
 colonnes_meta_utiles = [c for c in ["id_profil","occupants","fuite_L_par_jour","total_L_par_jour"]
                         if c in df_meta.columns]
 if "id_profil" not in df_meta.columns and "profile_id" in df_meta.columns:
@@ -138,11 +237,26 @@ if "id_profil" not in df_meta.columns and "profile_id" in df_meta.columns:
     if "total_L_par_jour" not in df_meta.columns and "total_L_par_day" in df_meta.columns:
         df_meta = df_meta.rename(columns={"total_L_par_day":"total_L_par_jour"})
 
-diagnostic = analyse_nuit.merge(df_meta[colonnes_meta_utiles], on="id_profil", how="left")
+# Merge final : nocturne + amont + meta
+diagnostic = (
+    analyse_nuit
+    .merge(amont, on="id_profil", how="left")                # ajoute volume_journalier & gros_consommateur
+    .merge(df_meta[colonnes_meta_utiles], on="id_profil", how="left")
+)
+
+# Tri pour lecture (suspects d'abord, puis volume_fuite décroissant)
+diagnostic = diagnostic.sort_values(
+    by=["fuite_suspecte", "volume_fuite_journalier_L", "volume_journalier_L"],
+    ascending=[False, False, False]
+)
+
+somme_fuites_abonnes_Lj = float(diagnostic["volume_fuite_journalier_L"].sum())
+
 
 chemin_diag = os.path.join(DOSSIER, "diagnostic_fuites_abonnes.csv")
 diagnostic.to_csv(chemin_diag, index=False, encoding="utf-8")
 print(f"[ok] Diagnostic fuites abonnés -> {chemin_diag}")
+
 
 # ---------- Graphique des suspects ----------
 suspects = diagnostic[diagnostic["fuite_suspecte"]].sort_values("debit_moyen_Ls", ascending=False)
@@ -178,12 +292,86 @@ plt.savefig(chemin_fig, dpi=160, bbox_inches="tight")
 plt.show()
 print(f"[ok] Graphique -> {chemin_fig}")
 
+# --- Affichages synthétiques demandés ---
+print("\n=== RÉCAP ABONNÉS SUSPECTS (fuite) ===")
+suspects = diagnostic[diagnostic["fuite_suspecte"]]
+if suspects.empty:
+    print("Aucun abonné suspect selon les seuils actuels.")
+else:
+    cols = ["id_profil","volume_fuite_journalier_L","debit_min_Ls","debit_med_Ls","debit_std_Ls","delta_Ls"]
+    cols = [c for c in cols if c in suspects.columns]
+    print(suspects[cols].to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
+
+print("\n=== GROS CONSOMMATEURS (> 500 L/j) ===")
+gros = diagnostic[diagnostic.get("gros_consommateur", False) == True]
+if gros.empty:
+    print("Aucun gros consommateur selon le seuil.")
+else:
+    cols = ["id_profil","volume_journalier_L","volume_fuite_journalier_L"]
+    cols = [c for c in cols if c in gros.columns]
+    print(gros[cols].sort_values("volume_journalier_L", ascending=False).to_string(
+        index=False, float_format=lambda x: f"{x:,.0f}"))
+
+
 # ---------- Récap console ----------
 print("\n=== RÉCAP ===")
 print(f"- Volume distribué (source={source_compteur}) : {volume_distribution_Lj:,.0f} L/j")
 print(f"- Somme volumes abonnés : {volume_total_abonnes:,.0f} L/j")
-print(f"- Fuite globale estimée : {volume_fuite_global:,.0f} L/j")
-print(f"- Abonnés suspects : {suspects.shape[0]} / {df['id_profil'].nunique()}")
-if suspects.shape[0] > 0:
-    aff = suspects[["id_profil","debit_moyen_Ls","debit_std_Ls","delta_Ls","volume_nocturne_estime_Lj"]]
-    print(aff.to_string(index=False))
+
+# Fuite globale réseau (distribution - abonnés)
+print(f"- Fuite globale estimée (réseau) : {volume_fuite_global:,.0f} L/j")
+
+# Fuites abonnées (somme des min nocturnes)
+print(f"- Somme des fuites abonnées estimées (min nocturne) : {somme_fuites_abonnes_Lj:,.0f} L/j")
+
+# Liste des abonnés suspectés + leur fuite (tri décroissant)
+suspects = diagnostic[diagnostic["fuite_suspecte"]].copy()
+suspects = suspects.sort_values("volume_fuite_journalier_L", ascending=False)
+
+print("\n=== FUITES PAR ABONNÉ (min nocturne) ===")
+
+suspects = diagnostic[diagnostic["fuite_suspecte"] == True].copy()
+
+if suspects.empty:
+    print("Aucun abonné suspect selon les seuils actuels.")
+else:
+    cols = ["id_profil","volume_fuite_journalier_L","debit_min_Ls","debit_med_Ls","debit_std_Ls","delta_Ls"]
+    cols = [c for c in cols if c in suspects.columns]
+
+    table = suspects[cols].sort_values("volume_fuite_journalier_L", ascending=False).copy()
+
+    table["volume_fuite_journalier_L"] = table["volume_fuite_journalier_L"].apply(lambda v: f"{v:,.0f}")
+    table["debit_min_Ls"] = table["debit_min_Ls"].apply(lambda v: f"{v:.5f}")
+
+    print(table.to_string(index=False))
+
+# Gros consommateurs > 500 L/j (utilise l'analyse amont)
+print("\n=== GROS CONSOMMATEURS (> 500 L/j) ===")
+
+if "gros_consommateur" in diagnostic.columns and "volume_journalier_L" in diagnostic.columns:
+    gros = diagnostic[diagnostic["gros_consommateur"] == True].copy()
+
+    if gros.empty:
+        print("Aucun gros consommateur selon le seuil.")
+    else:
+        cols = ["id_profil","volume_journalier_L","volume_fuite_journalier_L"]
+        cols = [c for c in cols if c in gros.columns]
+
+        table = gros[cols].sort_values("volume_journalier_L", ascending=False).copy()
+        table["volume_journalier_L"] = table["volume_journalier_L"].apply(lambda v: f"{v:,.0f}")
+
+        if "volume_fuite_journalier_L" in table.columns:
+            table["volume_fuite_journalier_L"] = table["volume_fuite_journalier_L"].apply(lambda v: f"{v:,.0f}")
+
+        print(table.to_string(index=False))
+else:
+    print("⚠ Analyse amont manquante.")
+
+for _, row in suspects.iterrows():
+    msg = (
+        f"⚠ Fuite abonné {int(row['id_profil'])}\n"
+        f"Estimation : {row['volume_fuite_journalier_L']:.0f} L/j\n"
+        f"Min nocturne : {row['debit_min_Ls']:.5f} L/s"
+    )
+    envoyer_sms(msg)
+
